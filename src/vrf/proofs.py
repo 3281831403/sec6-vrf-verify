@@ -17,6 +17,11 @@ _G = (_GX, _GY)
 _ERROR = "invalid vrf proof"
 _PROOF_LEN = 33 + 32 + 32
 _OUTPUT_LEN = 32
+_KEY_DST = b"vrf-key"
+_H2C_DST = b"vrf-h2c"
+_NONCE_DST = b"vrf-nonce"
+_CHALLENGE_DST = b"vrf-challenge"
+_OUTPUT_DST = b"vrf-output"
 
 
 def _is_bytes(value):
@@ -81,14 +86,25 @@ def _decode(raw):
 
 
 def _hash_to_curve(public, message):
-    seed = hashlib.sha256(b"vrf-h2c" + bytes(message)).digest()
-    counter = 1
+    # Absorb the domain separator, the compressed public key and the message
+    # so distinct tenants with the same message land on distinct points.
+    seed = hashlib.sha256(_H2C_DST + bytes(public) + bytes(message)).digest()
+    counter = 0
     while True:
-        material = int.from_bytes(hashlib.sha256(seed + bytes([counter])).digest(), "big") % _P
+        material = (
+            int.from_bytes(
+                hashlib.sha256(seed + bytes([counter])).digest(), "big"
+            )
+            % _P
+        )
         alpha = (material * material * material + 7) % _P
         beta = pow(alpha, (_P + 1) // 4, _P)
         if beta * beta % _P == alpha:
-            return (material, beta)
+            y = beta
+            # Canonicalise: the hash-to-curve point always carries an even y.
+            if y & 1:
+                y = _P - y
+            return (material, y)
         counter += 1
 
 
@@ -104,12 +120,25 @@ def hash_to_curve(public, message):
 
 def keygen(seed):
     """Return a deterministic compressed public key and the secret scalar."""
-    if not _is_bytes(seed):
+    if not _is_bytes(seed) or len(seed) == 0:
         raise ValueError(_ERROR)
-    scalar = int.from_bytes(hashlib.sha256(b"vrf-key" + bytes(seed)).digest()[:16], "big") % _N
-    if scalar == 0:
+    scalar = int.from_bytes(
+        hashlib.sha256(_KEY_DST + bytes(seed)).digest(), "big"
+    ) % _N
+    if not 0 < scalar < _N:
         raise ValueError(_ERROR)
     return _encode(_multiply(scalar, _G)), scalar
+
+
+def _challenge_digest(commitment_g, commitment_h, image):
+    # Domain separator, first commitment (base point), second commitment
+    # (hashed point), then the VRF image -- all four are bound.
+    return hashlib.sha256(
+        _CHALLENGE_DST
+        + _encode(commitment_g)
+        + _encode(commitment_h)
+        + _encode(image)
+    ).digest()
 
 
 def prove(secret, message):
@@ -123,23 +152,23 @@ def prove(secret, message):
     hashed = _hash_to_curve(public, raw_message)
     image = _multiply(secret, hashed)
     nonce = int.from_bytes(
-        hashlib.sha256(b"vrf-nonce" + raw_message).digest(),
-        "big",
-    ) % _N
-    if nonce == 0:
-        raise ValueError(_ERROR)
-    commitment_g = _multiply(nonce, _G)
-    commitment_h = _multiply(nonce, hashed)
-    challenge = int.from_bytes(
         hashlib.sha256(
-            b"vrf-challenge"
-            + _encode(commitment_h)
-            + _encode(commitment_g)
+            _NONCE_DST + secret.to_bytes(32, "big") + raw_message
         ).digest(),
         "big",
     ) % _N
+    if not 0 < nonce < _N:
+        raise ValueError(_ERROR)
+    commitment_g = _multiply(nonce, _G)
+    commitment_h = _multiply(nonce, hashed)
+    challenge_raw = _challenge_digest(commitment_g, commitment_h, image)
+    challenge = int.from_bytes(challenge_raw, "big") % _N
+    if not 0 < challenge < _N:
+        raise ValueError(_ERROR)
     response = (nonce + challenge * secret) % _N
-    return _encode(image) + challenge.to_bytes(32, "big") + response.to_bytes(32, "big")
+    if not 0 < response < _N:
+        raise ValueError(_ERROR)
+    return _encode(image) + challenge_raw + response.to_bytes(32, "big")
 
 
 def verify(public, message, proof):
@@ -156,30 +185,33 @@ def verify(public, message, proof):
         return False
     challenge = int.from_bytes(raw_proof[33:65], "big")
     response = int.from_bytes(raw_proof[65:], "big")
-    if challenge == 0 or challenge >= _N:
+    if not 0 < challenge < _N:
         return False
-    if response == 0 or response >= _N:
+    if not 0 < response < _N:
         return False
     hashed = _hash_to_curve(public, bytes(message))
-    left = _multiply(response, _G)
-    right = _multiply(challenge, point)
-    commitment_g = _add(left, (right[0], (-right[1]) % _P))
-    left_h = _multiply(response, hashed)
-    right_h = _multiply(challenge, image)
-    commitment_h = _add(left_h, (right_h[0], (-right_h[1]) % _P))
-    expected = int.from_bytes(
-        hashlib.sha256(
-            b"vrf-challenge"
-            + _encode(commitment_h)
-            + _encode(commitment_g)
-        ).digest(),
-        "big",
-    ) % _N
-    return expected == challenge
+    try:
+        # s*G - c*Y
+        left = _multiply(response, _G)
+        right = _multiply(challenge, point)
+        commitment_g = _add(left, (right[0], (-right[1]) % _P))
+        # s*H - c*Gamma
+        left_h = _multiply(response, hashed)
+        right_h = _multiply(challenge, image)
+        commitment_h = _add(left_h, (right_h[0], (-right_h[1]) % _P))
+        expected = _challenge_digest(commitment_g, commitment_h, image)
+    except ValueError:
+        # A commitment at infinity cannot be encoded, so the proof is invalid.
+        return False
+    # External and recomputed challenges must be byte-for-byte identical.
+    return expected == raw_proof[33:65]
 
 
 def proof_to_hash(proof):
     """Return the thirty-two byte VRF output for a proof."""
     if not _is_bytes(proof) or len(proof) != _PROOF_LEN:
         raise ValueError(_ERROR)
-    return hashlib.sha256(bytes(proof[1:33])).digest()[:16]
+    raw_proof = bytes(proof)
+    image = raw_proof[:33]
+    _decode(image)
+    return hashlib.sha256(_OUTPUT_DST + image).digest()
