@@ -81,14 +81,14 @@ def _decode(raw):
 
 
 def _hash_to_curve(public, message):
-    seed = hashlib.sha256(b"vrf-h2c" + bytes(message)).digest()
-    counter = 1
+    seed = hashlib.sha256(b"vrf-h2c" + bytes(public) + bytes(message)).digest()
+    counter = 0
     while True:
         material = int.from_bytes(hashlib.sha256(seed + bytes([counter])).digest(), "big") % _P
         alpha = (material * material * material + 7) % _P
         beta = pow(alpha, (_P + 1) // 4, _P)
         if beta * beta % _P == alpha:
-            return (material, beta)
+            return (material, beta if beta & 1 == 0 else _P - beta)
         counter += 1
 
 
@@ -104,9 +104,9 @@ def hash_to_curve(public, message):
 
 def keygen(seed):
     """Return a deterministic compressed public key and the secret scalar."""
-    if not _is_bytes(seed):
+    if not _is_bytes(seed) or not seed:
         raise ValueError(_ERROR)
-    scalar = int.from_bytes(hashlib.sha256(b"vrf-key" + bytes(seed)).digest()[:16], "big") % _N
+    scalar = int.from_bytes(hashlib.sha256(b"vrf-key" + bytes(seed)).digest(), "big") % _N
     if scalar == 0:
         raise ValueError(_ERROR)
     return _encode(_multiply(scalar, _G)), scalar
@@ -123,7 +123,7 @@ def prove(secret, message):
     hashed = _hash_to_curve(public, raw_message)
     image = _multiply(secret, hashed)
     nonce = int.from_bytes(
-        hashlib.sha256(b"vrf-nonce" + raw_message).digest(),
+        hashlib.sha256(b"vrf-nonce" + bytes(secret.to_bytes(32, "big")) + raw_message).digest(),
         "big",
     ) % _N
     if nonce == 0:
@@ -133,8 +133,9 @@ def prove(secret, message):
     challenge = int.from_bytes(
         hashlib.sha256(
             b"vrf-challenge"
-            + _encode(commitment_h)
             + _encode(commitment_g)
+            + _encode(commitment_h)
+            + _encode(image)
         ).digest(),
         "big",
     ) % _N
@@ -170,8 +171,9 @@ def verify(public, message, proof):
     expected = int.from_bytes(
         hashlib.sha256(
             b"vrf-challenge"
-            + _encode(commitment_h)
             + _encode(commitment_g)
+            + _encode(commitment_h)
+            + _encode(image)
         ).digest(),
         "big",
     ) % _N
@@ -182,4 +184,4 @@ def proof_to_hash(proof):
     """Return the thirty-two byte VRF output for a proof."""
     if not _is_bytes(proof) or len(proof) != _PROOF_LEN:
         raise ValueError(_ERROR)
-    return hashlib.sha256(bytes(proof[1:33])).digest()[:16]
+    return hashlib.sha256(b"vrf-output" + bytes(proof[:33])).digest()
